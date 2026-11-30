@@ -1,0 +1,149 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Harry Bird <harrybirdnz@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 10:30:00 +1100
+Subject: [PATCH] GBM-DRM-PRIME-present-the-DV-video-plane-with-a-bounded-flip
+
+After a Dolby Vision seek / stall-recovery flush the video plane's
+page flip can stall in the kernel for a long time (the vc4 HVS channel
+waits on its display-list handshake and the flip-done never fires).
+The video plane is presented synchronously, so the render loop blocks
+in drmModeAtomicCommit, the render pool fills, OutputPicture blocks in
+WaitForBuffer, the audio sink fills and JSON-RPC / the UI deadlock.
+
+Present the video plane non-blocking with a tracked out-fence and wait
+for that fence with a bounded timeout instead of the blocking flip:
+
+- a healthy flip lands within two frames, so the wait behaves exactly
+  like the synchronous commit it replaces (buffer retirement semantics
+  are preserved),
+- when the flip does not land in time the CRTC is cycled off and on
+  (the vc4 HVS channel is stopped and re-initialised, which re-arms it)
+  and presentation continues instead of wedging.
+
+Signed-off-by: Harry Bird <harrybirdnz@users.noreply.github.com>
+---
+diff --git a/xbmc/windowing/gbm/drm/DRMAtomic.cpp b/xbmc/windowing/gbm/drm/DRMAtomic.cpp
+index eb8f6a5..726d3ca 100644
+--- a/xbmc/windowing/gbm/drm/DRMAtomic.cpp
++++ b/xbmc/windowing/gbm/drm/DRMAtomic.cpp
+@@ -24,10 +24,25 @@
+ #include <drm_fourcc.h>
+ #include <drm_mode.h>
+ #include <fcntl.h>
++#include <poll.h>
+ #include <unistd.h>
+ 
+ using namespace KODI::WINDOWING::GBM;
+ 
++namespace
++{
++//! \brief Whether the sync_file named by \p fd is signalled within \p timeoutMs.
++bool WaitFlip(int fd, unsigned int timeoutMs)
++{
++  struct pollfd pf = {.fd = fd, .events = POLLIN};
++  int r;
++  while ((r = poll(&pf, 1, static_cast<int>(timeoutMs))) < 0 && errno == EINTR)
++  {
++  }
++  return r > 0;
++}
++} // namespace
++
+ void CDRMAtomic::DrmAtomicCommit(int fb_id, int flags, bool rendered, bool videoLayer)
+ {
+   // Declared at function scope so the blob outlives drmModeAtomicCommit.
+@@ -174,6 +189,26 @@ void CDRMAtomic::DrmAtomicCommit(int fb_id, int flags, bool rendered, bool video
+       AddProperty(m_video_plane, "IN_FENCE_FD", static_cast<uint64_t>(m_videoInFenceFd));
+   }
+ 
++  // The Dolby Vision video plane is presented synchronously here, and after a
++  // seek / stall-recovery flush its flip can stall in the kernel for a long
++  // time (vc4 HVS channel waiting on its dlist handshake), wedging the render
++  // loop: the render pool fills, OutputPicture blocks, and JSON-RPC deadlocks.
++  // Present the plane non-blocking instead and wait on the commit's out-fence
++  // with a bounded timeout. A healthy flip lands within two frames; when it
++  // does not, cycle the CRTC (the HVS channel re-arms) and carry on rather
++  // than block. Buffer retirement semantics are preserved: the wait only
++  // returns once the flip landed, or after the recovery kick.
++  const bool boundedFlip =
++      videoLayer && !(flags & DRM_MODE_ATOMIC_ALLOW_MODESET) && SupportsFencing();
++  if (boundedFlip)
++  {
++    // the EGL fence path may already have asked for the out-fence
++    if (!outFence)
++      AddProperty(m_crtc, "OUT_FENCE_PTR", reinterpret_cast<uint64_t>(&m_outFenceFd));
++    flags |= DRM_MODE_ATOMIC_NONBLOCK;
++    outFence = true;
++  }
++
+   ret = drmModeAtomicCommit(m_fd, m_req->Get(), flags, nullptr);
+   NoteCommit(ret < 0 || !outFence ? -1 : m_outFenceFd);
+   if (ret < 0)
+@@ -206,6 +241,20 @@ void CDRMAtomic::DrmAtomicCommit(int fb_id, int flags, bool rendered, bool video
+     m_videoInFenceFd = -1;
+   }
+ 
++  if (boundedFlip && ret == 0 && m_outFenceFd != -1)
++  {
++    if (!WaitFlip(m_outFenceFd, m_videoFlipTimeoutMs))
++    {
++      CLog::LogF(LOGWARNING,
++                 "video plane flip did not complete within {} ms, cycling the CRTC to "
++                 "re-arm the HVS channel",
++                 m_videoFlipTimeoutMs);
++      KickCrtc();
++    }
++    close(m_outFenceFd);
++    m_outFenceFd = -1;
++  }
++
+   m_atomicRequestQueue.emplace_back(std::make_unique<CDRMAtomicRequest>());
+   m_req = m_atomicRequestQueue.back().get();
+ }
+@@ -344,6 +393,17 @@ bool CDRMAtomic::SetActive(bool active)
+   return true;
+ }
+ 
++void CDRMAtomic::KickCrtc()
++{
++  // Cycle the CRTC: the vc4 HVS channel is stopped and re-initialised on the
++  // disable/enable pair, which re-arms it when a page flip has stalled (the
++  // channel stuck at its display list's end, so the flip-done never fires).
++  SetActive(false);
++  FlipPage(nullptr, false, false, false);
++  SetActive(true);
++  FlipPage(nullptr, false, false, false);
++}
++
+ bool CDRMAtomic::AddProperty(CDRMObject* object, const char* name, uint64_t value)
+ {
+   if (!object)
+diff --git a/xbmc/windowing/gbm/drm/DRMAtomic.h b/xbmc/windowing/gbm/drm/DRMAtomic.h
+index 5b362d8..83267a7 100644
+--- a/xbmc/windowing/gbm/drm/DRMAtomic.h
++++ b/xbmc/windowing/gbm/drm/DRMAtomic.h
+@@ -44,6 +44,15 @@ public:
+   //! \brief Keep the GUI plane off the output's first rows (scaled into the rest)
+   void SetGuiPlaneTop(uint32_t rows) { m_guiPlaneTop = rows; }
+ 
++  /*!
++   * \brief Cycle the CRTC off and on to re-arm a stalled vc4 HVS channel.
++   *
++   * Called when a video-plane flip does not complete within the bounded
++   * wait: the channel is stopped and re-initialised, and the next frame's
++   * display list is re-installed, so presentation resumes.
++   */
++  void KickCrtc();
++
+   // Probe whether any DRM device supports atomic modesetting, with no
+   // connector required. Used to decide atomic-vs-legacy before falling back.
+   static bool SupportsAtomicModesetting();
+@@ -55,6 +64,8 @@ private:
+   int m_videoInFenceFd{-1};
+   uint32_t m_guiPlaneTop{0};
+   bool m_active = true;
++  //! How long the video plane's flip may take before the CRTC is cycled.
++  unsigned int m_videoFlipTimeoutMs{500};
+ 
+   class CDRMAtomicRequest
+   {

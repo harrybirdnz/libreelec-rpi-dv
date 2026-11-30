@@ -1,0 +1,117 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Harry Bird <harrybirdnz@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 10:45:00 +1100
+Subject: [PATCH] drm/vc4: hvs: free stale dlist entries at EOF and re-arm the
+ channel
+
+A channel that reaches the end of its display list while entries are
+sitting in the stale list is halted: vc4_hvs_schedule_dlist_sweep() only
+clears the channel's EOF interrupt once the stale list is empty, and
+vc4_hvs_dlist_free_work() only frees an entry once the fifo frame count
+passes the entry's target. A channel halted in EOF never advances that
+count, so the two wait on each other and the channel never runs again:
+its display list never latches, the page flip's completion never fires
+and any blocking atomic commit waits in wait_for_flip_done.
+
+This is hit in practice by LibreELEC's Dolby Vision stack after a
+seek / stall-recovery flush (a burst of commits replacing display lists
+in the same frame): the video plane stops presenting and the UI
+deadlocks.
+
+Once the channel is in EOF it will not scan any stale entry again - its
+next frame starts from the current display-list pointer - so free those
+entries immediately, and clear the EOF interrupt for the channels whose
+stale entries are all gone, so they can run again.
+
+Signed-off-by: Harry Bird <harrybirdnz@users.noreply.github.com>
+---
+--- a/drivers/gpu/drm/vc4/vc4_hvs.c	2026-12-01 10:08:58.514731174 +1100
++++ b/drivers/gpu/drm/vc4/vc4_hvs.c	2026-12-01 10:08:58.656496600 +1100
+@@ -786,12 +786,48 @@
+  * entry will no longer be used, and thus will only free those entries
+  * when we will have reached that frame count.
+  */
++static bool vc4_hvs_channel_in_eof(struct vc4_hvs *hvs, unsigned int channel)
++{
++	struct vc4_dev *vc4 = hvs->vc4;
++	u32 status;
++	int idx;
++
++	if (vc4->gen < VC4_GEN_6_C)
++		return false;
++
++	if (!drm_dev_enter(&vc4->base, &idx))
++		return false;
++
++	status = VC4_GET_FIELD(HVS_READ(SCALER6_DISPX_STATUS(channel)),
++			       SCALER6_DISPX_STATUS_MODE);
++
++	drm_dev_exit(idx);
++
++	return status == SCALER6_DISPX_STATUS_MODE_EOF;
++}
++
++static bool vc4_hvs_channel_has_stale_entries(struct vc4_hvs *hvs,
++					      unsigned int channel)
++{
++	struct vc4_hvs_dlist_allocation *alloc;
++
++	lockdep_assert_held(&hvs->mm_lock);
++
++	list_for_each_entry(alloc, &hvs->stale_dlist_entries, node) {
++		if (alloc->channel == channel)
++			return true;
++	}
++
++	return false;
++}
++
+ static void vc4_hvs_dlist_free_work(struct work_struct *work)
+ {
+ 	struct vc4_hvs *hvs = container_of(work, struct vc4_hvs, free_dlist_work);
+ 	struct vc4_hvs_dlist_allocation *cur, *next;
+ 	unsigned long flags;
+ 	bool active[3];
++	bool eof[3] = {false, false, false};
+ 	u8 frcnt[3];
+ 	int i;
+ 
+@@ -799,14 +835,38 @@
+ 	for (i = 0; i < 3; i++) {
+ 		frcnt[i] = vc4_hvs_get_fifo_frame_count(hvs, i);
+ 		active[i] = vc4_hvs_check_channel_active(hvs, i);
++		eof[i] = vc4_hvs_channel_in_eof(hvs, i);
+ 	}
+ 	list_for_each_entry_safe(cur, next, &hvs->stale_dlist_entries, node) {
++		/* Once the channel reached EOF it will not scan any stale
++		 * entry again: its next frame starts from the current
++		 * display-list pointer. Keeping the entry around waits for a
++		 * fifo frame count that can never arrive (the channel is
++		 * halted in EOF), so the sweep never completes and the
++		 * channel's EOF interrupt is never cleared - a deadlock that
++		 * stops every subsequent flip from completing. Free the
++		 * entry now instead.
++		 */
++		if (active[cur->channel] && eof[cur->channel]) {
++			vc4_hvs_free_dlist_entry_locked(hvs, cur);
++			continue;
++		}
++
+ 		if (active[cur->channel] &&
+ 		    !vc4_hvs_frcnt_lte(cur->target_frame_count, frcnt[cur->channel]))
+ 			continue;
+ 
+ 		vc4_hvs_free_dlist_entry_locked(hvs, cur);
+ 	}
++
++	/* A channel that was waiting on stale entries it can now be freed
++	 * from is re-armed: its EOF interrupt, held pending while entries
++	 * remained, is cleared so the channel can run again.
++	 */
++	for (i = 0; i < 3; i++) {
++		if (eof[i] && !vc4_hvs_channel_has_stale_entries(hvs, i))
++			vc4_hvs_irq_clear_eof(hvs, i);
++	}
+ 	spin_unlock_irqrestore(&hvs->mm_lock, flags);
+ }
+ 
